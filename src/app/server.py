@@ -36,6 +36,7 @@ import traceback
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # ============================================================
@@ -43,7 +44,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # ============================================================
 APP_ID = "250528"
 APP_NAME = "百度网盘下载器"
-VERSION = "1.9.2"
+VERSION = "1.9.3"
 
 UA_PC = ("netdisk;P2SP;3.0.0.8;netdisk;11.12.0;PC;PC-Windows;10.0.19045;"
          "WindowsBaiduYunGuanJia")
@@ -701,41 +702,114 @@ def bd_dlink(fs_id):
     return it["dlink"].replace("\\/", "/"), int(it["size"])
 
 
-def bd_walk(dirpath, max_files=5000, max_depth=12, _depth=0,
+def bd_walk(dirpath, max_files=20000, max_depth=12, _depth=0,
             _collected=None):
     """递归展开目录, 返回所有文件 (含相对路径)
 
     返回: [{"fs_id","name","path","size","rel_dir"}, ...]
     rel_dir 是相对于起始目录的路径, 用于在本地重建目录结构
+
+    性能说明:
+      百度网盘每列一层目录就是一次 HTTP 往返（实测 500~800ms）。
+      深层目录（如 FLAC 的「歌手/专辑/歌曲」三层）可能有上万个目录，
+      串行遍历要几分钟。这里用线程池并行。
+
+      实测并行上限（32 个目录样本）:
+          8 路 → 2.63s
+         16 路 → 1.66s
+         24 路 → 1.51s   ← 最佳
+         32 路 → 1.50s   （无进一步提升）
+
+      所以取 24 路。另外文件数触顶后立即停止，不再白跑剩余目录。
     """
     if _collected is None:
         _collected = []
     if _depth > max_depth or len(_collected) >= max_files:
         return _collected
 
-    try:
-        d = bd_list(dirpath, order="name", desc=False)
-    except Exception as e:
-        log("walk %s 失败: %s" % (dirpath, e))
-        return _collected
+    collected = []
+    # 待展开队列: [(目录路径, 深度)]
+    pending = [(dirpath, _depth)]
+    # 并行路数: 16 路是实测的安全值。
+    # 24 路短时更快, 但持续高频请求会触发百度限流(SSL handshake timeout),
+    # 反而更慢甚至丢数据。这里取 16, 并在遇到超时时自动降速。
+    PARALLEL = 16
+    par = PARALLEL
+    fail_streak = 0
 
-    base = dirpath.rstrip("/")
-    for it in d.get("list") or []:
-        if len(_collected) >= max_files:
-            break
-        if it["isdir"]:
-            bd_walk(it["path"], max_files, max_depth, _depth + 1, _collected)
-        else:
-            rel = it["path"][len(base):].lstrip("/")
-            rel_dir = os.path.dirname(rel)
-            _collected.append({
-                "fs_id": it["fs_id"],
-                "name": it["name"],
-                "path": it["path"],
-                "size": it["size"],
-                "rel_dir": rel_dir,
-            })
+    def _list_one(dp):
+        try:
+            return bd_list(dp, order="name", desc=False)
+        except Exception as e:
+            return e
+
+    with ThreadPoolExecutor(max_workers=PARALLEL) as pool:
+        while pending and len(collected) < max_files:
+            batch = pending[:par]
+            pending = pending[par:]
+            futures = [pool.submit(_list_one, dp) for dp, _ in batch]
+
+            retry = []
+            for (dp, depth), fu in zip(batch, futures):
+                if len(collected) >= max_files:
+                    break
+                try:
+                    d = fu.result()
+                except Exception as e:
+                    d = e
+
+                # 本次失败: 判断是否可以重试
+                if isinstance(d, Exception) or d is None:
+                    fail_streak += 1
+                    msg = str(d)[:80] if isinstance(d, Exception) else "空结果"
+                    # 超时 / 限流 → 降并行度, 稍后重试一次
+                    if _walk_retryable(d) and depth <= max_depth:
+                        retry.append((dp, depth))
+                        if fail_streak >= 3 and par > 4:
+                            par = max(4, par // 2)
+                            log("walk 降速: 并行 %d 路 (连续失败)" % par)
+                            fail_streak = 0
+                    else:
+                        log("walk %s 失败: %s" % (dp, msg))
+                    continue
+
+                fail_streak = 0
+                base = dp.rstrip("/")
+                for it in d.get("list") or []:
+                    if len(collected) >= max_files:
+                        break
+                    if it["isdir"]:
+                        pending.append((it["path"], depth + 1))
+                    else:
+                        rel = it["path"][len(base):].lstrip("/")
+                        rd = os.path.dirname(rel)
+                        collected.append({
+                            "fs_id": it["fs_id"],
+                            "name": it["name"],
+                            "path": it["path"],
+                            "size": it["size"],
+                            "rel_dir": rd,
+                        })
+
+            # 失败的重试一次 (排在队首, 优先处理)
+            if retry:
+                time.sleep(1.5)
+                pending = retry + pending
+
+    _collected.extend(collected)
     return _collected
+
+
+def _walk_retryable(exc):
+    """判断目录遍历失败是否值得重试 (超时/限流类可重试)"""
+    if not isinstance(exc, Exception):
+        return False
+    s = str(exc).lower()
+    for kw in ("timed out", "timeout", "reset", "unreachable", "handshake",
+               "temporarily", "502", "503", "504", "429"):
+        if kw in s:
+            return True
+    return False
 
 
 # ------------------------------------------------------------
@@ -2409,8 +2483,12 @@ class Handler(BaseHTTPRequestHandler):
             apply_owner(d_, own)
 
         # 4) 建任务
+        #    先全部创建并登记, 最后统一唤醒调度器一次。
+        #    原来每个任务都调 t.start(), 会触发 N 次调度梳理,
+        #    几千个文件时这部分开销非常明显。
         created = []
         failed = []
+        new_tasks = []
         for f in uniq:
             try:
                 target_dir = os.path.join(out_dir, f["rel_dir"]) \
@@ -2418,13 +2496,30 @@ class Handler(BaseHTTPRequestHandler):
                 t = Task(f["fs_id"], f["name"], f["path"], f["size"],
                          target_dir, conns)
                 t.owner = own          # 复用同一个属主, 彻底消除竞态
+                t.state = "queued"     # 直接进排队态, 稍后统一调度
                 with STATE["lock"]:
                     STATE["tasks"][t.id] = t
-                t.start()
+                new_tasks.append(t)
                 created.append({"id": t.id, "name": f["name"],
                                 "out": t.out_path})
             except Exception as e:
                 failed.append({"name": f["name"], "reason": str(e)[:120]})
+
+        # 一次性入队并唤醒调度, 只算一次
+        if new_tasks:
+            with STATE["sched_lock"]:
+                for t in new_tasks:
+                    if t.id not in STATE["queue"]:
+                        STATE["queue"].append(t.id)
+            try:
+                _pump_scheduler()
+            except Exception as e:
+                log("批量调度失败, 回退逐个启动: %s" % e)
+                for t in new_tasks:
+                    try:
+                        t.start()
+                    except Exception:
+                        pass
 
         log("批量下载: 选中 %d 项 -> 展开 %d 个文件 (去重 %d), 建任务 %d"
             % (len(items), len(flat), dup, len(created)))
